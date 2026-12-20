@@ -15,11 +15,11 @@ class Settings(BaseSettings):
 
     host: str = "127.0.0.1"
     port: int = 8011
-    backend: str = "qwen3"
-    model: str = "/home/simon/models/Qwen3-ASR-1.7B"
+    backend: str = "granite"
+    model: str = "/home/simon/models/granite-speech-5.0-2b"
     aligner_model: str = "/home/simon/models/Qwen3-ForcedAligner-0.6B"
     device: str = "cuda:0"
-    dtype: str = "float16"
+    dtype: str = "bfloat16"
     attention: str = "sdpa"
     language: str = "english"
     task: str = "transcribe"

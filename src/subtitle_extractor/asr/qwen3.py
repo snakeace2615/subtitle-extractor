@@ -86,18 +86,22 @@ class Qwen3AsrBackend(ChunkedAsrBackend):
         if len(results) != 1:
             raise RecognitionError("Expected one Qwen3 transcription")
         result = results[0]
-        try:
-            chunks = aligned_words(result.text, result.time_stamps)
-        except RecognitionError:
-            if not sentences:
-                raise
-            chunks = []
-        if sentences and chunks:
-            # For a cropped retry, bound the whole utterance by its aligned words.
-            chunks = [
-                {
-                    "text": result.text,
-                    "timestamp": (chunks[0]["timestamp"][0], chunks[-1]["timestamp"][1]),
-                }
-            ]
-        return {"text": result.text, "chunks": chunks}
+        return aligned_result(result.text, result.time_stamps, sentences=sentences)
+
+
+def aligned_result(text: str, stamps: Any, *, sentences: bool) -> dict[str, Any]:
+    try:
+        chunks = aligned_words(text, stamps)
+    except RecognitionError:
+        if not sentences:
+            raise
+        chunks = []
+    if sentences and chunks:
+        # For a cropped retry, bound the whole utterance by its aligned words.
+        chunks = [
+            {
+                "text": text,
+                "timestamp": (chunks[0]["timestamp"][0], chunks[-1]["timestamp"][1]),
+            }
+        ]
+    return {"text": text, "chunks": chunks}

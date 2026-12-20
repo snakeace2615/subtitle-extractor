@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from subtitle_extractor.asr.base import AsrBackend
+from subtitle_extractor.asr.granite import GraniteAsrBackend
 from subtitle_extractor.asr.mock import MockAsrBackend
 from subtitle_extractor.asr.qwen3 import Qwen3AsrBackend
 from subtitle_extractor.asr.segmentation import SegmentationOptions
@@ -10,8 +11,9 @@ from subtitle_extractor.config import Settings
 def create_backend(settings: Settings) -> AsrBackend:
     if settings.backend == "mock":
         return MockAsrBackend()
-    if settings.backend == "qwen3":
-        return Qwen3AsrBackend(
+    if settings.backend in {"granite", "qwen3"}:
+        backend = GraniteAsrBackend if settings.backend == "granite" else Qwen3AsrBackend
+        return backend(
             aligner_path=Path(settings.aligner_model),
             model_path=Path(settings.model),
             device=settings.device,

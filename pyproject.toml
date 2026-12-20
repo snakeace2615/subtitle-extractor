@@ -19,7 +19,8 @@ asr = [
   "qwen-asr==0.0.6",
   "accelerate>=1.0,<2",
   "safetensors>=0.4,<1",
-  "transformers>=4.53,<5",
+  "transformers>=4.57,<5",
+  "torchaudio>=2.6",
   "silero-vad>=6.2,<7",
 ]
 dev = [

@@ -2,7 +2,7 @@
 
 从本地视频或音频中提取带时间轴的原文字幕。这个仓库只负责语音识别，不负责翻译。
 
-默认使用本地 `Qwen3-ASR-1.7B` 和 `Qwen3-ForcedAligner-0.6B`、Transformers FP16 和 ROCm GPU。程序启动时递归扫描媒体目录一次，过滤已经成功提取且输入与配置均未变化的视频，处理完后退出。FastAPI 作为可选的单文件调用方式保留。
+默认使用本地 `Granite Speech 5.0 2B` 识别语音，使用 `Qwen3-ForcedAligner-0.6B` 生成词级时间戳。推理使用 Transformers、BF16 和 ROCm GPU。程序启动时递归扫描媒体目录一次，过滤已经成功提取且输入与配置均未变化的视频，处理完后退出。FastAPI 作为可选的单文件调用方式保留。
 
 ## 接口边界
 
@@ -17,6 +17,13 @@
     cp .env.example .env
 
 安装 ASR 依赖前请先装好与系统匹配的 PyTorch 和 torchaudio。运行前确认 `torch.cuda.is_available()` 为 `True`，并确保系统能够执行 `ffmpeg` 和 `sox`。
+
+安装 [IBM Granite Speech 5.0 2B](https://huggingface.co/ibm-granite/granite-speech-5.0-2b) 和对齐器到本地。已有对齐器时只需下载第一项。启动服务时只读取本地文件。
+
+```bash
+hf download ibm-granite/granite-speech-5.0-2b --local-dir ~/models/granite-speech-5.0-2b --include "*.json" "*.txt" "*.jinja" "model.safetensors"
+hf download Qwen/Qwen3-ForcedAligner-0.6B --local-dir ~/models/Qwen3-ForcedAligner-0.6B
+```
 
 ## 使用方法
 
@@ -76,17 +83,22 @@ SUBTITLE_EXTRACTOR_INPUT_MOUNT_SOURCE=Y:\模型制作视频
 SUBTITLE_EXTRACTOR_INPUT_MOUNT_TYPE=drvfs
 SUBTITLE_EXTRACTOR_INPUT_MOUNT_OPTIONS=ro
 SUBTITLE_EXTRACTOR_DATA_DIR=/home/simon/subtitle-output
-SUBTITLE_EXTRACTOR_BACKEND=qwen3
-SUBTITLE_EXTRACTOR_MODEL=/home/simon/models/Qwen3-ASR-1.7B
+SUBTITLE_EXTRACTOR_BACKEND=granite
+SUBTITLE_EXTRACTOR_DTYPE=bfloat16
+SUBTITLE_EXTRACTOR_MODEL=/home/simon/models/granite-speech-5.0-2b
 SUBTITLE_EXTRACTOR_ALIGNER_MODEL=/home/simon/models/Qwen3-ForcedAligner-0.6B
 SUBTITLE_EXTRACTOR_LANGUAGE=english
 SUBTITLE_EXTRACTOR_FFMPEG_CHUNK_SECONDS=60
 SUBTITLE_EXTRACTOR_FILE_SETTLE_SECONDS=60
 ```
 
-已有环境升级时，在项目虚拟环境中执行 `python -m pip install -e '.[asr,dev]'`，并同步修改本地 `.env` 的后端、识别模型和对齐模型三项。两个目录均需包含完整的本地模型和处理器文件。批处理默认识别英语，自动检测可设 `SUBTITLE_EXTRACTOR_LANGUAGE=auto`。Qwen3 仅支持 `transcribe`。
+已有环境升级时，在项目虚拟环境中执行 `python -m pip install -e '.[asr,dev]'`，同步修改本地 `.env` 的后端、模型和精度配置。保留现有对齐器。要切回 Qwen3，将后端、模型和精度分别改回 `qwen3`、`/home/simon/models/Qwen3-ASR-1.7B` 和 `float16`。
 
-切换到 Qwen3 后，常规全量扫描会重新处理旧模型的结果。仅需处理已有待办和失败任务时，使用 `subtitle-extractor scan --status pending --status failed`。
+Granite 只执行原语种转写，支持英语、法语、德语、西班牙语、葡萄牙语和日语。默认语言为 `english`，也可使用 `auto` 省略输入语种提示。自动模式下结果的 `source_language` 为 `und`。俄语不在支持范围内。对俄语视频请另行选择合适的后端。
+
+Granite 对每个正常音频块只转写一次，直接将带标点的原文交给强制对齐器。对齐或识别异常仍可触发局部重试。提取端不再读取术语表，翻译端独立维护中英文术语映射。
+
+之前未使用识别术语表的 Granite 任务可继续复用缓存。之前启用词表的任务在常规扫描时会重新提取。只处理待办和失败任务可使用 `subtitle-extractor scan --status pending --status failed`。共享目录及 `subtitle-document/v1` 不变。重新提取改变了原文后，翻译端下次扫描会重新翻译对应视频。
 
 如果输入目录不需要挂载，将 `SUBTITLE_EXTRACTOR_INPUT_MOUNT_SOURCE` 留空即可关闭自动挂载。
 
@@ -109,7 +121,7 @@ SUBTITLE_EXTRACTOR_FILE_SETTLE_SECONDS=60
 ## 全视频人声预检测
 
 只检查一个视频是否有人声，使用相对于输入目录的路径。命令只解码音轨并在 CPU 上运行 Silero VAD，
-不会加载 Qwen3、调用翻译服务或写入任务目录。
+不会加载识别和对齐模型、调用翻译服务或写入任务目录。
 
 ```bash
 subtitle-extractor detect-speech "How to Freehand part 1 Circles and Lines.mp4"
@@ -150,7 +162,7 @@ subtitle-extractor detect-speech "How to Freehand part 1 Circles and Lines.mp4"
 
 ## 词级断句与静音保护
 
-[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 使用 `return_time_stamps=True` 获取强制对齐结果，按原文恢复标点和空格。对齐缺词或文字不一致时触发局部重试。程序按词级时间戳组句，
+Granite 将每个音频块的原文交给 [Qwen3 强制对齐器](https://github.com/QwenLM/Qwen3-ASR)，按原文恢复标点和空格。对齐缺词或文字不一致时触发局部重试。程序按词级时间戳组句，
 默认在标点、至少 0.6 秒停顿、6 秒片段时长或 84 字符上限处断句。
 时间仍以原音频为基准，跨音频块累计偏移；不会删除静音后压缩时间轴。
 缺失结束时间最多延长 0.6 秒，并限制在下一词开始及音频块结束之前。
@@ -165,7 +177,7 @@ subtitle-extractor detect-speech "How to Freehand part 1 Circles and Lines.mp4"
 无法可靠修正时，仅重识别异常词及相邻词的局部音频，正常词直接保留。
 重试次数沿用 `SUBTITLE_EXTRACTOR_RETRY_LEVELS`，窗口不超过 30 秒及配置的重试窗口上限；
 较大的异常范围仍由原有分块重试机制缩小后处理。
-局部词级对齐仍失败时，Qwen3 重新识别该范围，用首尾对齐词限定整段时间。只有原文一致（忽略大小写、空格与标点）、
+局部词级对齐仍失败时，当前后端重新识别该范围，用首尾对齐词限定整段时间。只有原文一致（忽略大小写、空格与标点）、
 时间有序且没有越界、并获得启用的 VAD 支持时才接受，记录 `sentence_timestamp_fallback`。
 句级回退保留整句，可能超过通常的 6 秒或 84 字符限制，需要人工复核，不猜测词时间来强行拆句。
 缺少全部时间戳、倒序时间、过大的词块、回退丢词或重复等仍会失败，不能发布不完整字幕。

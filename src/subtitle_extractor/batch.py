@@ -687,6 +687,9 @@ def build_profile(settings: Settings) -> ProfileReference:
         aligner=model_identity(settings.aligner_model),
         qwen_asr_version=package_version("qwen-asr"),
     )
+    if settings.backend == "granite":
+        # Preserve the fingerprint of previous single-pass (empty keyword list) runs.
+        payload.update(granite_prompt_version=2, keywords=[])
     fingerprint = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
     return ProfileReference(
         fingerprint=f"sha256:{fingerprint}",

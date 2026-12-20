@@ -16,8 +16,8 @@ def stamp(text: str, start: float, end: float) -> SimpleNamespace:
     return SimpleNamespace(text=text, start_time=start, end_time=end)
 
 
-def test_default_backend_and_unsupported_backend() -> None:
-    settings = Settings(_env_file=None)
+def test_qwen3_backend_and_unsupported_backend() -> None:
+    settings = Settings(_env_file=None, backend="qwen3", model="Qwen3-ASR-1.7B")
     backend = create_backend(settings)
     assert isinstance(backend, Qwen3AsrBackend)
     assert backend.model_name == "Qwen3-ASR-1.7B"
@@ -28,7 +28,7 @@ def test_default_backend_and_unsupported_backend() -> None:
 
 
 def test_qwen3_inference_preserves_transcript_and_offsets() -> None:
-    backend = create_backend(Settings(_env_file=None))
+    backend = create_backend(Settings(_env_file=None, backend="qwen3", model="Qwen3-ASR-1.7B"))
     assert isinstance(backend, Qwen3AsrBackend)
     pipeline = Mock()
     backend._pipeline = pipeline
@@ -67,7 +67,7 @@ def test_bad_alignment_triggers_recovery(stamps: list[SimpleNamespace] | None) -
 
 
 def test_qwen_profile_tracks_aligner_and_chunk_target() -> None:
-    settings = Settings(_env_file=None, model="asr", aligner_model="aligner-a")
+    settings = Settings(_env_file=None, backend="qwen3", model="asr", aligner_model="aligner-a")
     original = build_profile(settings).fingerprint
     settings.aligner_model = "aligner-b"
     assert build_profile(settings).fingerprint != original
