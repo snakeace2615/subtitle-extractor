@@ -77,3 +77,22 @@ async def test_transcription_rejects_media_outside_input_root(tmp_path: Path) ->
         )
 
     assert response.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_transcription_returns_no_speech_without_empty_document(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from subtitle_extractor.models import NoSpeechResult
+
+    media = tmp_path / "music.mp4"
+    media.write_bytes(b"video")
+    backend = Mock()
+    backend.transcribe.return_value = NoSpeechResult(duration_seconds=42)
+    monkeypatch.setattr("subtitle_extractor.api.build_backend", lambda _: backend)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=build_app(tmp_path)), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/transcriptions", json={"media_path": str(media)})
+    assert response.status_code == 200
+    assert response.json() == backend.transcribe.return_value.model_dump()

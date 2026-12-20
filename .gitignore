@@ -7,6 +7,8 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+/logs/*
+!/logs/.gitignore
 
 # Local development documentation and agent guidance
 /docs/

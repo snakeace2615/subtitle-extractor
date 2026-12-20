@@ -11,23 +11,31 @@ import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from subtitle_extractor.asr import AsrBackend, create_backend
+from subtitle_extractor.asr.quality import QualityIssue, QualityReport, RecognitionError
+from subtitle_extractor.asr.segmentation import SEGMENTATION_VERSION
 from subtitle_extractor.config import Settings
-from subtitle_extractor.models import SubtitleDocument
+from subtitle_extractor.media import find_sidecar_audio
+from subtitle_extractor.models import NoSpeechResult, SpeechStats, SubtitleDocument
 
 LOGGER = logging.getLogger(__name__)
 STATE_VERSION = 1
 
 
-class SourceFingerprint(BaseModel):
+class FileFingerprint(BaseModel):
     relative_path: str
     size: int = Field(ge=0)
     mtime_ns: int = Field(ge=0)
+
+
+class SourceFingerprint(FileFingerprint):
+    sidecar_audio: FileFingerprint | None = None
 
 
 class ProfileReference(BaseModel):
@@ -48,9 +56,14 @@ class ExtractionState(BaseModel):
     job_id: str
     source: SourceFingerprint
     profile: ProfileReference
-    status: Literal["pending", "processing", "complete", "failed"]
+    status: Literal["pending", "processing", "complete", "no_speech", "failed"]
     attempt: int = Field(ge=1)
-    output: str = "source.subtitle.json"
+    output: str | None = "source.subtitle.json"
+    duration_seconds: float | None = None
+    speech_seconds: float | None = None
+    speech_ratio: float | None = None
+    speech_regions: int | None = None
+    rechecked: bool | None = None
     started_at: str
     completed_at: str | None = None
     error: StateError | None = None
@@ -60,6 +73,7 @@ class ExtractionState(BaseModel):
 class BatchSummary:
     discovered: int = 0
     completed: int = 0
+    no_speech: int = 0
     skipped: int = 0
     failed: int = 0
     busy: int = 0
@@ -156,20 +170,76 @@ class BatchExtractor:
         self.settings = settings
         self.input_root = settings.input_dir.expanduser().resolve()
         self.data_root = settings.data_dir.expanduser().resolve()
+        self.log_root = settings.log_dir.expanduser().resolve()
+        self.video_log_path = self.log_root / "video-results.jsonl"
         self.backend_factory = backend_factory or (lambda: create_backend(settings))
         self._backend: AsrBackend | None = None
         self.profile = build_profile(settings)
 
-    def run(self) -> BatchSummary:
+    def run(self, statuses: set[str] | None = None) -> BatchSummary:
         if not self.input_root.is_dir():
             raise FileNotFoundError(f"Input directory not found: {self.input_root}")
         self._prepare_data_directories()
 
         media_paths = list(iter_media_files(self.input_root, self.settings.allowed_extensions))
+        if statuses is not None:
+            if not statuses or not statuses <= {
+                "pending",
+                "failed",
+                "processing",
+                "complete",
+                "no_speech",
+            }:
+                raise ValueError("Unsupported extraction status filter")
+            selected = []
+            for media_path in media_paths:
+                job_id = job_id_for(media_path.relative_to(self.input_root).as_posix())
+                state = read_state(
+                    self.data_root / "jobs" / job_id[:2] / job_id / "extract.state.json"
+                )
+                # Explicit status filters select existing states only, never unseen media.
+                if state is not None and state.status in statuses:
+                    selected.append(media_path)
+            media_paths = selected
         summary = BatchSummary(discovered=len(media_paths))
         for media_path in media_paths:
             outcome = self._process_media(media_path)
             setattr(summary, outcome, getattr(summary, outcome) + 1)
+        return summary
+
+    def _selected_path(self, relative_path: str) -> Path:
+        selector = PurePosixPath(relative_path)
+        if (
+            not relative_path
+            or selector.is_absolute()
+            or ".." in selector.parts
+            or "\\" in relative_path
+            or ":" in relative_path
+        ):
+            raise ValueError("Expected a safe media-relative path")
+        media_path = self.input_root.joinpath(*selector.parts)
+        if not media_path.resolve().is_relative_to(self.input_root):
+            raise ValueError("Media path is outside the configured input directory")
+        if (
+            not media_path.is_file()
+            or media_path.suffix.lower() not in self.settings.allowed_extensions
+        ):
+            raise ValueError("Selected media file is missing or has an unsupported extension")
+        return media_path
+
+    def detect_speech(self, relative_path: str) -> SpeechStats:
+        path = self._selected_path(relative_path)
+        backend = self.backend
+        if not hasattr(backend, "detect_speech"):
+            raise RuntimeError("Selected ASR backend does not support speech detection")
+        return backend.detect_speech(path)
+
+    def run_one(self, relative_path: str) -> BatchSummary:
+        media_path = self._selected_path(relative_path)
+        self._prepare_data_directories()
+        summary = BatchSummary(discovered=1)
+        outcome = self._process_media(media_path)
+        setattr(summary, outcome, 1)
         return summary
 
     @property
@@ -181,29 +251,57 @@ class BatchExtractor:
     def _prepare_data_directories(self) -> None:
         for name in ("jobs", "locks", "temp", "failed"):
             (self.data_root / name).mkdir(parents=True, exist_ok=True)
+        self.log_root.mkdir(parents=True, exist_ok=True)
 
     def _process_media(
         self,
         media_path: Path,
-    ) -> Literal["completed", "skipped", "failed", "busy", "deferred"]:
+    ) -> Literal["completed", "no_speech", "skipped", "failed", "busy", "deferred"]:
+        relative_path = media_path.relative_to(self.input_root).as_posix()
+        job_id = job_id_for(relative_path)
+        job_dir = self.data_root / "jobs" / job_id[:2] / job_id
+        state_path = job_dir / "extract.state.json"
+        output_path = job_dir / "source.subtitle.json"
+
         try:
             source = fingerprint_source(media_path, self.input_root)
         except OSError as exc:
             LOGGER.error("Cannot inspect %s: %s", media_path, exc)
+            self._record_video_result(
+                media_path=media_path,
+                relative_path=relative_path,
+                job_id=job_id,
+                job_dir=job_dir,
+                output_path=output_path,
+                status="failed",
+                error=f"{type(exc).__name__}: {exc}",
+            )
             return "failed"
 
         if not source_is_settled(source, self.settings.file_settle_seconds):
             LOGGER.info("Deferred unsettled media: %s", source.relative_path)
+            self._record_video_result(
+                media_path=media_path,
+                relative_path=relative_path,
+                job_id=job_id,
+                job_dir=job_dir,
+                output_path=output_path,
+                status="deferred",
+            )
             return "deferred"
 
-        job_id = job_id_for(source.relative_path)
-        job_dir = self.data_root / "jobs" / job_id[:2] / job_id
-        state_path = job_dir / "extract.state.json"
-        output_path = job_dir / "source.subtitle.json"
         previous_state = read_state(state_path)
 
         if self._can_skip(previous_state, source, output_path):
             LOGGER.info("Skipped completed media: %s", source.relative_path)
+            self._record_video_result(
+                media_path=media_path,
+                relative_path=relative_path,
+                job_id=job_id,
+                job_dir=job_dir,
+                output_path=output_path,
+                status="skipped",
+            )
             return "skipped"
 
         same_attempt_series = bool(
@@ -211,13 +309,32 @@ class BatchExtractor:
             and previous_state.source == source
             and previous_state.profile.fingerprint == self.profile.fingerprint
         )
+        quality_limit_reached = bool(
+            same_attempt_series
+            and previous_state
+            and previous_state.status == "failed"
+            and previous_state.attempt >= self.settings.max_attempts
+            and previous_state.error
+            and previous_state.error.type in {"RecognitionError", "WordTimestampError"}
+        )
         if (
             same_attempt_series
             and previous_state is not None
             and previous_state.status == "failed"
             and previous_state.attempt >= self.settings.max_attempts
+            and not quality_limit_reached
         ):
             LOGGER.error("Maximum attempts reached for: %s", source.relative_path)
+            self._record_video_result(
+                media_path=media_path,
+                relative_path=relative_path,
+                job_id=job_id,
+                job_dir=job_dir,
+                output_path=output_path,
+                status="failed",
+                attempt=previous_state.attempt,
+                error="Maximum attempts reached",
+            )
             return "failed"
         attempt = previous_state.attempt + 1 if same_attempt_series and previous_state else 1
 
@@ -227,6 +344,15 @@ class BatchExtractor:
         )
         if not lock.acquire():
             LOGGER.info("Task is already locked: %s", source.relative_path)
+            self._record_video_result(
+                media_path=media_path,
+                relative_path=relative_path,
+                job_id=job_id,
+                job_dir=job_dir,
+                output_path=output_path,
+                status="busy",
+                attempt=attempt,
+            )
             return "busy"
 
         started_at = utc_now()
@@ -244,19 +370,80 @@ class BatchExtractor:
                 LOGGER.info(
                     "Deferred media that changed before processing: %s", source.relative_path
                 )
+                self._record_video_result(
+                    media_path=media_path,
+                    relative_path=relative_path,
+                    job_id=job_id,
+                    job_dir=job_dir,
+                    output_path=output_path,
+                    status="deferred",
+                    attempt=attempt,
+                )
                 return "deferred"
 
             job_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_model(state_path, processing_state)
-            document = self.backend.transcribe(media_path, self.settings.language)
+            self._record_video_result(
+                media_path=media_path,
+                relative_path=relative_path,
+                job_id=job_id,
+                job_dir=job_dir,
+                output_path=output_path,
+                status="processing",
+                attempt=attempt,
+                event="started",
+            )
+            backend = self.backend
+            if hasattr(backend, "transcribe_job"):
+                context = {
+                    "job_dir": job_dir,
+                    "source_fingerprint": hashlib.sha256(
+                        canonical_json(source.model_dump()).encode()
+                    ).hexdigest(),
+                    "profile_fingerprint": self.profile.fingerprint,
+                }
+                if quality_limit_reached and hasattr(backend, "transcribe_job_best_effort"):
+                    document = backend.transcribe_job_best_effort(
+                        media_path, self.settings.language, **context
+                    )
+                else:
+                    try:
+                        document = backend.transcribe_job(
+                            media_path, self.settings.language, **context
+                        )
+                    except RecognitionError:
+                        if attempt < self.settings.max_attempts or not hasattr(
+                            backend, "transcribe_job_best_effort"
+                        ):
+                            raise
+                        document = backend.transcribe_job_best_effort(
+                            media_path, self.settings.language, **context
+                        )
+            else:
+                document = backend.transcribe(media_path, self.settings.language)
+            if fingerprint_source(media_path, self.input_root) != source:
+                raise RuntimeError("Source media changed during transcription")
+
+            if isinstance(document, NoSpeechResult):
+                state = processing_state.model_copy(
+                    update={**document.model_dump(), "completed_at": utc_now(), "output": None}
+                )
+                atomic_write_model(state_path, state)
+                LOGGER.info("No speech detected after two passes: %s", relative_path)
+                self._record_video_result(
+                    media_path=media_path,
+                    relative_path=relative_path,
+                    job_id=job_id,
+                    job_dir=job_dir,
+                    output_path=output_path,
+                    status="no_speech",
+                    attempt=attempt,
+                )
+                return "no_speech"
+
             document = SubtitleDocument.model_validate(
                 document.model_copy(update={"media_file": source.relative_path})
             )
-
-            current_source = fingerprint_source(media_path, self.input_root)
-            if current_source != source:
-                raise RuntimeError("Source media changed during transcription")
-
             atomic_write_model(output_path, document)
             validated_document = SubtitleDocument.model_validate_json(
                 output_path.read_text(encoding="utf-8")
@@ -267,11 +454,52 @@ class BatchExtractor:
             complete_state = processing_state.model_copy(
                 update={"status": "complete", "completed_at": utc_now()}
             )
+            quality_path = job_dir / "extract.quality.json"
+            if hasattr(backend, "transcribe_job") and quality_path.exists():
+                report = QualityReport.model_validate_json(quality_path.read_text())
+                if report.profile_fingerprint != self.profile.fingerprint:
+                    raise RuntimeError("Quality report profile does not match current extraction")
+                if report.speech is not None:
+                    complete_state = complete_state.model_copy(update=report.speech.model_dump())
+                if report.needs_review:
+                    LOGGER.warning("Completed with recognition warnings; review %s", quality_path)
+                report.status = "complete"
+                report.published_source_sha256 = hashlib.sha256(
+                    output_path.read_bytes()
+                ).hexdigest()
+                atomic_write_model(quality_path, report)
             atomic_write_model(state_path, complete_state)
             LOGGER.info("Completed media: %s", source.relative_path)
+            self._record_video_result(
+                media_path=media_path,
+                relative_path=relative_path,
+                job_id=job_id,
+                job_dir=job_dir,
+                output_path=output_path,
+                status="completed",
+                attempt=attempt,
+            )
             return "completed"
         except Exception as exc:
             LOGGER.exception("Extraction failed for %s", source.relative_path)
+            quality_path = job_dir / "extract.quality.json"
+            if quality_path.exists():
+                try:
+                    report = QualityReport.model_validate_json(quality_path.read_text())
+                    report.status = "failed"
+                    report.published_source_sha256 = None
+                    report.issues.append(
+                        QualityIssue(
+                            code="job_failed",
+                            start=0,
+                            end=0,
+                            message=str(exc)[:500],
+                            severity="error",
+                        )
+                    )
+                    atomic_write_model(quality_path, report)
+                except (OSError, ValueError):
+                    LOGGER.exception("Could not update quality report for %s", source.relative_path)
             failed_state = processing_state.model_copy(
                 update={
                     "status": "failed",
@@ -287,9 +515,56 @@ class BatchExtractor:
                 atomic_write_model(state_path, failed_state)
             except OSError:
                 LOGGER.exception("Could not persist failed state for %s", source.relative_path)
+            self._record_video_result(
+                media_path=media_path,
+                relative_path=relative_path,
+                job_id=job_id,
+                job_dir=job_dir,
+                output_path=output_path,
+                status="failed",
+                attempt=attempt,
+                error=f"{type(exc).__name__}: {str(exc).strip() or 'Unknown extraction error'}",
+            )
             return "failed"
         finally:
             lock.release()
+
+    def _record_video_result(
+        self,
+        *,
+        media_path: Path,
+        relative_path: str,
+        job_id: str,
+        job_dir: Path,
+        output_path: Path,
+        status: str,
+        attempt: int | None = None,
+        event: str = "result",
+        error: str | None = None,
+    ) -> None:
+        payload: dict[str, object] = {
+            "timestamp": utc_now(),
+            "event": event,
+            "status": status,
+            "video": relative_path,
+            "media_path": str(media_path),
+            "job_id": job_id,
+            "job_dir": str(job_dir),
+            "output_path": None if status == "no_speech" else str(output_path),
+        }
+        if attempt is not None:
+            payload["attempt"] = attempt
+        if error is not None:
+            payload["error"] = error[:500]
+
+        try:
+            self.log_root.mkdir(parents=True, exist_ok=True)
+            with self.video_log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            LOGGER.warning("Could not append video result log %s: %s", self.video_log_path, exc)
 
     def _can_skip(
         self,
@@ -299,11 +574,19 @@ class BatchExtractor:
     ) -> bool:
         if (
             state is None
-            or state.status != "complete"
             or state.source != source
             or state.profile.fingerprint != self.profile.fingerprint
-            or state.output != output_path.name
         ):
+            return False
+        if state.status == "no_speech":
+            return (
+                state.output is None
+                and state.rechecked is True
+                and state.speech_regions == state.speech_seconds == state.speech_ratio == 0
+                and state.duration_seconds is not None
+                and state.duration_seconds > 0
+            )
+        if state.status != "complete" or state.output != output_path.name:
             return False
         try:
             document = SubtitleDocument.model_validate_json(output_path.read_text(encoding="utf-8"))
@@ -333,15 +616,31 @@ def iter_media_files(root: Path, extensions: frozenset[str]) -> Iterator[Path]:
 def fingerprint_source(path: Path, root: Path) -> SourceFingerprint:
     relative_path = path.relative_to(root).as_posix()
     stat = os.stat(path, follow_symlinks=False)
+    sidecar_path = find_sidecar_audio(path)
+    sidecar_audio = fingerprint_file(sidecar_path, root) if sidecar_path is not None else None
     return SourceFingerprint(
         relative_path=relative_path,
+        size=stat.st_size,
+        mtime_ns=stat.st_mtime_ns,
+        sidecar_audio=sidecar_audio,
+    )
+
+
+def fingerprint_file(path: Path, root: Path) -> FileFingerprint:
+    stat = os.stat(path, follow_symlinks=False)
+    return FileFingerprint(
+        relative_path=path.relative_to(root).as_posix(),
         size=stat.st_size,
         mtime_ns=stat.st_mtime_ns,
     )
 
 
 def source_is_settled(source: SourceFingerprint, settle_seconds: int) -> bool:
-    return time.time_ns() - source.mtime_ns >= settle_seconds * 1_000_000_000
+    newest_mtime_ns = max(
+        source.mtime_ns,
+        source.sidecar_audio.mtime_ns if source.sidecar_audio is not None else 0,
+    )
+    return time.time_ns() - newest_mtime_ns >= settle_seconds * 1_000_000_000
 
 
 def job_id_for(relative_path: str) -> str:
@@ -360,7 +659,34 @@ def build_profile(settings: Settings) -> ProfileReference:
         "schema_version": "subtitle-document/v1",
         "audio_sample_rate": 16000,
         "ffmpeg_chunk_seconds": settings.ffmpeg_chunk_seconds,
+        "segmentation_version": SEGMENTATION_VERSION,
+        "word_timestamps": True,
+        "subtitle_max_seconds": settings.subtitle_max_seconds,
+        "subtitle_max_chars": settings.subtitle_max_chars,
+        "subtitle_pause_seconds": settings.subtitle_pause_seconds,
+        "subtitle_missing_end_seconds": settings.subtitle_missing_end_seconds,
+        "subtitle_max_word_seconds": settings.subtitle_max_word_seconds,
+        "silence_floor_db": settings.silence_floor_db,
+        "speech_detector": settings.speech_detector,
+        "speech_precheck": "silero-v1"
+        if settings.speech_precheck and settings.speech_detector == "silero"
+        else None,
+        "vad_version": package_version("silero-vad")
+        if settings.speech_detector == "silero"
+        else None,
+        "vad_threshold": settings.vad_threshold,
+        "vad_padding_ms": settings.vad_padding_ms,
+        "retry_window_seconds": settings.retry_window_seconds,
+        "retry_overlap_seconds": settings.retry_overlap_seconds,
+        "retry_levels": settings.retry_levels,
+        "transformers_version": package_version("transformers"),
     }
+    payload.update(
+        backend=settings.backend,
+        chunking="speech-gaps-45-75-v1",
+        aligner=model_identity(settings.aligner_model),
+        qwen_asr_version=package_version("qwen-asr"),
+    )
     fingerprint = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
     return ProfileReference(
         fingerprint=f"sha256:{fingerprint}",
@@ -436,3 +762,10 @@ def atomic_write_model(path: Path, model: BaseModel) -> None:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def package_version(name: str) -> str:
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return "unavailable"

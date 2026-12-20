@@ -4,7 +4,7 @@ from fastapi import Depends, FastAPI, HTTPException
 
 from subtitle_extractor.asr import AsrBackend, create_backend
 from subtitle_extractor.config import Settings, get_settings
-from subtitle_extractor.models import TranscriptionRequest, TranscriptionResponse
+from subtitle_extractor.models import NoSpeechResult, TranscriptionRequest, TranscriptionResponse
 
 
 async def get_api_settings() -> Settings:
@@ -23,14 +23,7 @@ def create_app() -> FastAPI:
     backend_cache: dict[tuple[str, ...], AsrBackend] = {}
 
     def cached_backend(settings: Settings) -> AsrBackend:
-        key = (
-            settings.backend,
-            settings.model,
-            settings.device,
-            settings.dtype,
-            settings.attention,
-            settings.task,
-        )
+        key = (settings.model_dump_json(),)
         if key not in backend_cache:
             backend_cache[key] = build_backend(settings)
         return backend_cache[key]
@@ -39,11 +32,11 @@ def create_app() -> FastAPI:
     async def health(settings: SettingsDependency) -> dict[str, str]:
         return {"status": "ok", "backend": settings.backend, "model": settings.model}
 
-    @app.post("/v1/transcriptions", response_model=TranscriptionResponse)
+    @app.post("/v1/transcriptions", response_model=TranscriptionResponse | NoSpeechResult)
     async def transcribe(
         request: TranscriptionRequest,
         settings: SettingsDependency,
-    ) -> TranscriptionResponse:
+    ) -> TranscriptionResponse | NoSpeechResult:
         media_path = request.resolved_media_path()
         if not media_path.is_file():
             raise HTTPException(status_code=404, detail=f"Media file not found: {media_path}")
@@ -60,6 +53,8 @@ def create_app() -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         document = backend.transcribe(media_path, request.language)
+        if isinstance(document, NoSpeechResult):
+            return document
         return TranscriptionResponse(
             backend=backend.name,
             model=backend.model_name,

@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -48,3 +49,19 @@ class TranscriptionResponse(BaseModel):
     backend: str
     model: str
     document: SubtitleDocument
+
+
+class SpeechStats(BaseModel):
+    duration_seconds: float = Field(gt=0)
+    speech_seconds: float = Field(ge=0)
+    speech_ratio: float = Field(ge=0, le=1)
+    speech_regions: int = Field(ge=0)
+    rechecked: bool
+
+
+class NoSpeechResult(SpeechStats):
+    status: Literal["no_speech"] = "no_speech"
+    speech_seconds: Literal[0] = 0
+    speech_ratio: Literal[0] = 0
+    speech_regions: Literal[0] = 0
+    rechecked: Literal[True] = True
